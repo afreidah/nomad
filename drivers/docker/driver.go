@@ -56,23 +56,6 @@ import (
 )
 
 var (
-	dockerTransientErrs = []string{
-		"Client.Timeout exceeded while awaiting headers",
-		"EOF",
-		"API error (500)",
-	}
-
-	// recoverableErrTimeouts returns a recoverable error if the error was due
-	// to timeouts
-	recoverableErrTimeouts = func(err error) error {
-		r := false
-		if strings.Contains(err.Error(), "Client.Timeout exceeded while awaiting headers") ||
-			strings.Contains(err.Error(), "EOF") {
-			r = true
-		}
-		return nstructs.NewRecoverableError(err, r)
-	}
-
 	// taskHandleVersion is the version of task handle which this driver sets
 	// and understands how to decode driver state
 	taskHandleVersion = 1
@@ -512,6 +495,9 @@ func (d *Driver) createContainer(client createContainerClient, config createCont
 	var backoff time.Duration
 
 CREATE:
+	if err := d.ctx.Err(); err != nil {
+		return nil, err
+	}
 	_, createErr := client.ContainerCreate(d.ctx, mclient.ContainerCreateOptions{
 		Name:             config.Name,
 		Config:           config.Config,
@@ -529,6 +515,10 @@ CREATE:
 	d.logger.Debug("failed to create container", "container_name",
 		config.Name, "image_name", image, "image_id", config.Config.Image,
 		"attempt", attempted+1, "error", createErr)
+
+	if err := d.ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Volume management tools like Portworx may not have detached a volume
 	// from a previous node before Nomad started a task replacement task.
@@ -558,7 +548,7 @@ CREATE:
 			_, err = client.ContainerRemove(d.ctx, container.Container.ID, mclient.ContainerRemoveOptions{Force: true})
 			if err != nil {
 				d.logger.Error("failed to purge container", "container_id", container.Container.ID)
-				return nil, recoverableErrTimeouts(fmt.Errorf("Failed to purge container %s: %s", container.Container.ID, err))
+				return nil, recoverableErrTimeouts(fmt.Errorf("Failed to purge container %s: %w", container.Container.ID, err))
 			} else {
 				d.logger.Info("purged container", "container_id", container.Container.ID)
 			}
@@ -567,7 +557,11 @@ CREATE:
 		if attempted < d.config.ContainerExistsAttempts {
 			attempted++
 			backoff = helper.Backoff(50*time.Millisecond, time.Minute, attempted)
-			time.Sleep(backoff)
+			select {
+			case <-d.ctx.Done():
+				return nil, d.ctx.Err()
+			case <-time.After(backoff):
+			}
 			goto CREATE
 		}
 
@@ -575,11 +569,18 @@ CREATE:
 		// There is still a very small chance this is possible even with the
 		// coordinator so retry.
 		return nil, nstructs.NewRecoverableError(createErr, true)
-	} else if isDockerTransientError(createErr) && attempted < 5 {
-		attempted++
-		backoff = helper.Backoff(50*time.Millisecond, time.Minute, attempted)
-		time.Sleep(backoff)
-		goto CREATE
+	} else if isDockerTransientError(createErr) {
+		if attempted < 5 {
+			attempted++
+			backoff = helper.Backoff(50*time.Millisecond, time.Minute, attempted)
+			select {
+			case <-d.ctx.Done():
+				return nil, d.ctx.Err()
+			case <-time.After(backoff):
+			}
+			goto CREATE
+		}
+		return nil, nstructs.NewRecoverableError(createErr, true)
 	}
 
 	return nil, recoverableErrTimeouts(createErr)
@@ -597,6 +598,9 @@ func (d *Driver) startContainer(c mclient.ContainerInspectResult) error {
 	var backoff time.Duration
 
 START:
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
 	_, startErr := dockerClient.ContainerStart(d.ctx, c.Container.ID, mclient.ContainerStartOptions{})
 	if startErr == nil || errdefs.IsConflict(startErr) {
 		return nil
@@ -604,11 +608,19 @@ START:
 
 	d.logger.Debug("failed to start container", "container_id", c.Container.ID, "attempt", attempted+1, "error", startErr)
 
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+
 	if isDockerTransientError(startErr) {
 		if attempted < 5 {
 			attempted++
 			backoff = helper.Backoff(50*time.Millisecond, time.Minute, attempted)
-			time.Sleep(backoff)
+			select {
+			case <-d.ctx.Done():
+				return d.ctx.Err()
+			case <-time.After(backoff):
+			}
 			goto START
 		}
 		return nstructs.NewRecoverableError(startErr, true)
@@ -715,10 +727,21 @@ func (d *Driver) resolveRegistryAuthentication(driverConfig *TaskConfig, repo st
 // loadImage creates an image by loading it from the file system
 func (d *Driver) loadImage(task *drivers.TaskConfig, driverConfig *TaskConfig, dockerClient *client.Client) (id string, user string, err error) {
 
-	archive := filepath.Join(task.TaskDir().LocalDir, driverConfig.LoadImage)
+	localDir := task.TaskDir().LocalDir
+	archive := filepath.Join(localDir, driverConfig.LoadImage)
 	d.logger.Debug("loading image from disk", "archive", archive)
 
-	f, err := os.Open(archive)
+	relArchive, err := filepath.Rel(localDir, archive)
+	if err != nil {
+		return "", "", fmt.Errorf("unable to open image archive: %v", err)
+	}
+	root, err := os.OpenRoot(localDir)
+	if err != nil {
+		return "", "", fmt.Errorf("unable to open image archive: %v", err)
+	}
+	defer root.Close()
+
+	f, err := root.Open(relArchive)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to open image archive: %v", err)
 	}
@@ -763,29 +786,44 @@ func (d *Driver) convertAllocPathsForWindowsLCOW(task *drivers.TaskConfig, image
 	return nil
 }
 
+// bind returns a "src:dst[:opts]" bind for hostConfig.Binds, with the
+// configured SELinux label appended to opts.
+func (d *Driver) bind(src, dst string, opts ...string) string {
+	if selinuxLabel := d.config.Volumes.SelinuxLabel; selinuxLabel != "" {
+		opts = append(opts, selinuxLabel)
+	}
+	if len(opts) == 0 {
+		return src + ":" + dst
+	}
+	return src + ":" + dst + ":" + strings.Join(opts, ",")
+}
+
+// generatedFileBind returns the bind config for a file the driver generates
+// for the task, such as /etc/hosts or /etc/resolv.conf. It is a bind rather
+// than a mount because the mounts API cannot relabel the file for SELinux.
+func (d *Driver) generatedFileBind(m *drivers.MountConfig) string {
+	var opts []string
+	if m.Readonly {
+		opts = append(opts, "ro")
+	}
+	if m.PropagationMode != "" {
+		opts = append(opts, m.PropagationMode)
+	}
+	return d.bind(m.HostPath, m.TaskPath, opts...)
+}
+
 func (d *Driver) containerBinds(task *drivers.TaskConfig, driverConfig *TaskConfig) ([]string, error) {
 	taskLocalBindVolume := driverConfig.VolumeDriver == ""
 	if !d.config.Volumes.Enabled && !taskLocalBindVolume {
 		return nil, fmt.Errorf("volumes are not enabled; cannot use volume driver %q", driverConfig.VolumeDriver)
 	}
 
-	allocDirBind := fmt.Sprintf("%s:%s", task.TaskDir().SharedAllocDir, task.Env[taskenv.AllocDir])
-	taskLocalBind := fmt.Sprintf("%s:%s", task.TaskDir().LocalDir, task.Env[taskenv.TaskLocalDir])
-	secretDirBind := fmt.Sprintf("%s:%s", task.TaskDir().SecretsDir, task.Env[taskenv.SecretsDir])
-	selinuxLabel := d.config.Volumes.SelinuxLabel
-
-	binds := []string{allocDirBind, taskLocalBind, secretDirBind}
-
-	logsROFlag := "ro"
-	if selinuxLabel != "" {
-		// Apply SELinux Label to each built-in bind
-		for i := range binds {
-			binds[i] = fmt.Sprintf("%s:%s", binds[i], selinuxLabel)
-		}
-		logsROFlag = "ro," + selinuxLabel
+	binds := []string{
+		d.bind(task.TaskDir().SharedAllocDir, task.Env[taskenv.AllocDir]),
+		d.bind(task.TaskDir().LocalDir, task.Env[taskenv.TaskLocalDir]),
+		d.bind(task.TaskDir().SecretsDir, task.Env[taskenv.SecretsDir]),
+		d.bind(task.TaskDir().SharedAllocDir+"/logs", task.Env[taskenv.AllocDir]+"/logs", "ro"),
 	}
-	allocLogsDirBind := fmt.Sprintf("%s/logs:%s/logs:%s", task.TaskDir().SharedAllocDir, task.Env[taskenv.AllocDir], logsROFlag)
-	binds = append(binds, allocLogsDirBind)
 
 	for _, userbind := range driverConfig.Volumes {
 		// This assumes host OS = docker container OS.
@@ -814,19 +852,11 @@ func (d *Driver) containerBinds(task *drivers.TaskConfig, driverConfig *TaskConf
 			}
 		}
 
-		bind := src + ":" + dst
-		opts := mode
-		if opts != "" {
-			if selinuxLabel != "" {
-				opts += "," + selinuxLabel
-			}
-		} else {
-			opts = selinuxLabel
+		var opts []string
+		if mode != "" {
+			opts = append(opts, mode)
 		}
-		if opts != "" {
-			bind += ":" + opts
-		}
-		binds = append(binds, bind)
+		binds = append(binds, d.bind(src, dst, opts...))
 	}
 
 	return binds, nil
@@ -1297,15 +1327,7 @@ func (d *Driver) createContainerConfig(task *drivers.TaskConfig, driverConfig *T
 			// erase the extra_hosts field if we have a mount so we don't get
 			// conflicting options error from dockerd
 			driverConfig.ExtraHosts = nil
-			hostConfig.Mounts = append(hostConfig.Mounts, mount.Mount{
-				Target:   etcHostMount.TaskPath,
-				Source:   etcHostMount.HostPath,
-				Type:     "bind",
-				ReadOnly: etcHostMount.Readonly,
-				BindOptions: &mount.BindOptions{
-					Propagation: mount.Propagation(etcHostMount.PropagationMode),
-				},
-			})
+			hostConfig.Binds = append(hostConfig.Binds, d.generatedFileBind(etcHostMount))
 		}
 	}
 
@@ -1317,15 +1339,7 @@ func (d *Driver) createContainerConfig(task *drivers.TaskConfig, driverConfig *T
 		if err != nil {
 			return c, fmt.Errorf("failed to build mount for resolv.conf: %v", err)
 		}
-		hostConfig.Mounts = append(hostConfig.Mounts, mount.Mount{
-			Target:   dnsMount.TaskPath,
-			Source:   dnsMount.HostPath,
-			Type:     "bind",
-			ReadOnly: dnsMount.Readonly,
-			BindOptions: &mount.BindOptions{
-				Propagation: mount.Propagation(dnsMount.PropagationMode),
-			},
-		})
+		hostConfig.Binds = append(hostConfig.Binds, d.generatedFileBind(dnsMount))
 	} else {
 		if len(driverConfig.DNSSearchDomains) > 0 {
 			hostConfig.DNSSearch = driverConfig.DNSSearchDomains
@@ -1691,7 +1705,7 @@ func (d *Driver) containerByName(name string) (*mclient.ContainerInspectResult, 
 		d.logger.Error("failed to query list of containers matching name",
 			"container_name", name)
 		return nil, recoverableErrTimeouts(
-			fmt.Errorf("Failed to query list of containers: %s", err))
+			fmt.Errorf("Failed to query list of containers: %w", err))
 	}
 
 	// container names with a / pre-pended to the Nomad generated container names
@@ -2003,16 +2017,38 @@ func (d *Driver) ExecTaskStreaming(ctx context.Context, taskID string, opts *dri
 		_ = resp.CloseWrite()
 	}()
 
+	const (
+		execStartupRetries       = 10
+		execStartupRetryInterval = 5 * time.Millisecond
+	)
 	exitCode := 999
+	retries := 0
+
 	for {
 		inspect, err := client.ExecInspect(ctx, exec.ID, mclient.ExecInspectOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to inspect exec: %v", err)
 		}
 
-		running := inspect.Running
-		if running {
+		if inspect.Running {
+			retries = execStartupRetries // process started, no more retries
 			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		// we can receive the response from ContainerExecAttach before the
+		// exec'd process has actually started, at which point we would get
+		// Running=false but zero values for Pid and ExitCode which we'd then
+		// treat as successful completion. If the PID is still 0 we might be in
+		// this window, so retry until the PID has been set or we run out of
+		// retries.
+		if inspect.PID == 0 && retries < execStartupRetries {
+			retries++
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(execStartupRetryInterval):
+			}
 			continue
 		}
 
@@ -2148,19 +2184,36 @@ func sliceMergeUlimit(ulimitsRaw map[string]string) ([]*containerapi.Ulimit, err
 	return ulimits, nil
 }
 
-func isDockerTransientError(err error) bool {
-	if err == nil {
+func isDockerTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
 
-	errMsg := err.Error()
-	for _, te := range dockerTransientErrs {
-		if strings.Contains(errMsg, te) {
-			return true
-		}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
 
-	return false
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// recoverableErrTimeouts marks transport timeouts and interrupted responses as
+// recoverable.
+func recoverableErrTimeouts(err error) error {
+	return nstructs.NewRecoverableError(err, isDockerTransportError(err))
+}
+
+func isDockerTransientError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		// note: this intentionally short-circuits the same in
+		// isDockerTransportError so we don't pick up "internal canceled" errors
+		// as IsInternal and therefore transient
+		return false
+	}
+	return errdefs.IsInternal(err) ||
+		errdefs.IsUnavailable(err) ||
+		isDockerTransportError(err)
 }
 
 func stopWithZeroTimeout() mclient.ContainerStopOptions {
